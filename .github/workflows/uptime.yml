@@ -1,0 +1,56 @@
+# Production uptime for private projects, checked from a PUBLIC repo because public-repo Actions minutes are free
+# (the private ones ran out mid-month and every check then "failed" without running). Every 15 minutes, off the hour
+# marks where GitHub drops the most scheduled runs: /health must answer 200 (three tries a minute apart) and the TLS
+# certificate must have more than 14 days left (Caddy renews at 30). Down opens an issue (the owner gets an email);
+# recovery closes it. The last step re-enables this workflow so GitHub's 60-day inactivity rule never switches it off.
+name: uptime
+on:
+  schedule:
+    - cron: "7,22,37,52 * * * *"
+  workflow_dispatch:
+permissions: { issues: write, actions: write }
+concurrency: uptime
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        site:
+          - { name: grabt, url: "https://api.grabt.app/health" }
+    steps:
+      - id: probe
+        env: { URL: "${{ matrix.site.url }}" }
+        run: |
+          detail=""
+          for try in 1 2 3; do
+            code=$(curl -s -o /dev/null -m 20 -w '%{http_code}' "$URL" || true)
+            echo "try $try: $code"
+            [ "$code" = 200 ] && break
+            detail="$URL answered $code"
+            [ "$try" = 3 ] || sleep 60
+          done
+          if [ "$code" = 200 ]; then
+            host=${URL#https://}; host=${host%%/*}
+            end=$(echo | openssl s_client -connect "$host:443" -servername "$host" 2>/dev/null | openssl x509 -noout -enddate | cut -d= -f2)
+            left=$(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+            echo "certificate: $left days left"
+            if [ "$left" -gt 14 ]; then echo "up=true" >> "$GITHUB_OUTPUT"; exit 0; fi
+            detail="TLS certificate for $host expires in $left days"
+          fi
+          echo "up=false" >> "$GITHUB_OUTPUT"; echo "detail=$detail" >> "$GITHUB_OUTPUT"
+      - env: { GH_TOKEN: "${{ github.token }}", GH_REPO: "${{ github.repository }}", NAME: "${{ matrix.site.name }}" }
+        run: |
+          open=$(gh issue list --label "down:$NAME" --state open --json number --jq '.[0].number')
+          if [ "${{ steps.probe.outputs.up }}" = true ]; then
+            if [ -n "$open" ]; then gh issue close "$open" --comment "Back up at $(date -u +%FT%TZ)."; fi
+          elif [ -z "$open" ]; then
+            gh label create "down:$NAME" --color B60205 2>/dev/null || true
+            gh issue create --label "down:$NAME" --title "$NAME is down" --body "${{ steps.probe.outputs.detail }} at $(date -u +%FT%TZ). Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          fi
+  keepalive:
+    runs-on: ubuntu-latest
+    steps:
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/uptime.yml/enable"
